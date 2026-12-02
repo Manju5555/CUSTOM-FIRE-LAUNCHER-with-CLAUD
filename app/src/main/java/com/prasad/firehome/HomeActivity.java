@@ -20,9 +20,15 @@ import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.StateListDrawable;
+import android.net.ConnectivityManager;
+import android.net.NetworkInfo;
+import android.net.wifi.WifiInfo;
+import android.net.wifi.WifiManager;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.StatFs;
 import android.provider.Settings;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -69,12 +75,16 @@ public class HomeActivity extends Activity {
     private static final String KEY_LON = "lon";
     private static final String KEY_CITY = "city";
     private static final String KEY_CORNER_PCT = "corner_pct";
+    private static final String KEY_CRICKET_ENABLED = "cricket_pill";
 
     private static final int ID_BTN_CLEAN = 2000;
     private static final int ID_BTN_WIFI = 2001;
     private static final int ID_BTN_SETTINGS = 2002;
     private static final int ID_BTN_OPTIONS = 2003;
     private static final int ID_GRID = 2004;
+    private static final int ID_BTN_WEATHER = 2005;
+    private static final int ID_BTN_TV_SETTINGS = 2006;
+    private static final int ID_BTN_CRICKET = 2007;
 
     private static final int[][] GRADIENTS = {
             {0xFF0D9488, 0xFF064E3B}, // 1. Emerald Mint & Deep Teal
@@ -132,6 +142,14 @@ public class HomeActivity extends Activity {
     private GridView grid;
     private ImageView wallpaper;
     private TextView weatherView;
+    private TextView ramStoragePill;
+    private TextView wifiBtn;
+    private TextView cricketPill;
+    private TextView screensaverCricketView;
+    private Typeface thickFont;
+    private final List<String> cricketMatchLines = new ArrayList<>();
+    private JSONObject lastWeatherJson;
+    private String lastWeatherCity = "Mysore";
     private FrameLayout screensaverOverlay;
     private LinearLayout screensaverCard;
     private TextView screensaverWeatherView;
@@ -174,6 +192,25 @@ public class HomeActivity extends Activity {
         }
     };
 
+    private final Runnable ramStatsTick = new Runnable() {
+        @Override
+        public void run() {
+            updateRamStoragePill();
+            updateNetworkAndBluetoothBadges();
+            handler.postDelayed(this, 5000L);
+        }
+    };
+
+    private final Runnable cricketTick = new Runnable() {
+        @Override
+        public void run() {
+            if (isCricketEnabled()) {
+                fetchCricketScores();
+                handler.postDelayed(this, 30 * 1000L);
+            }
+        }
+    };
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -202,6 +239,13 @@ public class HomeActivity extends Activity {
         loadApps();
         handler.removeCallbacks(weatherTick);
         handler.post(weatherTick);
+        handler.removeCallbacks(ramStatsTick);
+        handler.post(ramStatsTick);
+        handler.removeCallbacks(cricketTick);
+        updateCricketPillVisibility();
+        if (isCricketEnabled()) {
+            handler.post(cricketTick);
+        }
         resetIdleTimer();
     }
 
@@ -221,6 +265,8 @@ public class HomeActivity extends Activity {
     protected void onPause() {
         super.onPause();
         handler.removeCallbacks(weatherTick);
+        handler.removeCallbacks(ramStatsTick);
+        handler.removeCallbacks(cricketTick);
         handler.removeCallbacks(screensaverIdleTrigger);
         handler.removeCallbacks(screensaverDriftTick);
         if (screensaverActive) {
@@ -235,6 +281,16 @@ public class HomeActivity extends Activity {
         loadApps();
         if (intent != null && intent.getBooleanExtra("screensaver", false)) {
             startScreensaver();
+            return;
+        }
+        if (intent != null && intent.getBooleanExtra("clean_ram", false)) {
+            if (screensaverActive) stopScreensaverImmediate();
+            handler.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    cleanRam();
+                }
+            }, 250);
             return;
         }
         if (screensaverActive) {
@@ -327,15 +383,27 @@ public class HomeActivity extends Activity {
         return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
     }
 
+    private Typeface getThickFont() {
+        if (thickFont != null) return thickFont;
+        Typeface tf = Typeface.create("sans-serif-black", Typeface.BOLD);
+        try {
+            tf = Typeface.create(Typeface.createFromAsset(getAssets(), "fonts/clock_thick.ttf"), Typeface.BOLD);
+        } catch (Throwable ignored) {
+        }
+        thickFont = tf;
+        return thickFont;
+    }
+
     private TextView makeTopButton(int id, String text, View.OnClickListener click) {
         TextView b = new TextView(this);
         b.setId(id);
         b.setText(text);
         b.setTextColor(Color.WHITE);
-        b.setTextSize(16);
+        b.setTextSize(13);
         b.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         b.setGravity(Gravity.CENTER);
-        b.setPadding(dp(18), dp(10), dp(18), dp(10));
+        b.setSingleLine(true);
+        b.setPadding(dp(11), dp(7), dp(11), dp(7));
         b.setFocusable(true);
         b.setFocusableInTouchMode(false);
         b.setClickable(true);
@@ -385,7 +453,7 @@ public class HomeActivity extends Activity {
 
         LinearLayout column = new LinearLayout(this);
         column.setOrientation(LinearLayout.VERTICAL);
-        column.setPadding(dp(44), dp(26), dp(44), dp(14));
+        column.setPadding(dp(28), dp(22), dp(28), dp(14));
         column.setClipChildren(false);
         column.setClipToPadding(false);
         root.addView(column, new FrameLayout.LayoutParams(-1, -1));
@@ -398,65 +466,146 @@ public class HomeActivity extends Activity {
         header.setClipToPadding(false);
         column.addView(header, new LinearLayout.LayoutParams(-1, -2));
 
+        LinearLayout clockWrap = new LinearLayout(this);
+        clockWrap.setOrientation(LinearLayout.HORIZONTAL);
+        clockWrap.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        header.addView(clockWrap, new LinearLayout.LayoutParams(0, -2, 1f));
+
         LinearLayout clockBox = new LinearLayout(this);
         clockBox.setOrientation(LinearLayout.VERTICAL);
-        header.addView(clockBox, new LinearLayout.LayoutParams(0, -2, 1f));
+        clockBox.setPadding(dp(14), dp(6), dp(14), dp(6));
+        GradientDrawable clockBg = new GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                new int[]{0x2E0F172A, 0x1EFFFFFF});
+        clockBg.setCornerRadius(dp(16));
+        clockBg.setStroke(dp(1), 0x44FFFFFF);
+        clockBox.setBackground(clockBg);
+        clockWrap.addView(clockBox, new LinearLayout.LayoutParams(-2, -2));
+
+        Typeface clockTf = getThickFont();
 
         TextClock clock = new TextClock(this);
-        clock.setFormat12Hour("h:mm a");
-        clock.setFormat24Hour("h:mm a");
+        clock.setFormat12Hour("h:mm:ss a");
+        clock.setFormat24Hour("h:mm:ss a");
         clock.setTextColor(Color.WHITE);
-        clock.setTextSize(44);
-        clock.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
+        clock.setTextSize(26);
+        clock.setSingleLine(true);
+        clock.setTypeface(clockTf);
+        clock.setShadowLayer(4f, 0f, 2f, 0x66000000);
         clockBox.addView(clock);
 
         TextClock date = new TextClock(this);
-        date.setFormat12Hour("EEEE, d MMMM");
-        date.setFormat24Hour("EEEE, d MMMM");
-        date.setTextColor(0xCCFFFFFF);
-        date.setTextSize(17);
+        date.setFormat12Hour("EEE, d MMM");
+        date.setFormat24Hour("EEE, d MMM");
+        date.setTextColor(0xDDE0F2FE);
+        date.setTextSize(13);
+        date.setSingleLine(true);
+        date.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         clockBox.addView(date);
 
         weatherView = new TextView(this);
+        weatherView.setId(ID_BTN_WEATHER);
         weatherView.setTextColor(Color.WHITE);
-        weatherView.setTextSize(20);
-        weatherView.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        weatherView.setTextSize(15);
+        weatherView.setSingleLine(true);
+        weatherView.setGravity(Gravity.CENTER);
+        weatherView.setPadding(dp(10), dp(6), dp(10), dp(6));
+        weatherView.setFocusable(true);
+        weatherView.setFocusableInTouchMode(false);
+        weatherView.setClickable(true);
+        weatherView.setNextFocusDownId(ID_GRID);
+        weatherView.setNextFocusRightId(ID_BTN_CLEAN);
+        StateListDrawable wBg = new StateListDrawable();
+        GradientDrawable wFocus = new GradientDrawable();
+        wFocus.setColor(0x5538BDF8);
+        wFocus.setCornerRadius(dp(20));
+        wFocus.setStroke(dp(2), Color.WHITE);
+        GradientDrawable wNorm = new GradientDrawable();
+        wNorm.setColor(0x22FFFFFF);
+        wNorm.setCornerRadius(dp(20));
+        wNorm.setStroke(dp(1), 0x33FFFFFF);
+        wBg.addState(new int[]{android.R.attr.state_focused}, wFocus);
+        wBg.addState(new int[]{android.R.attr.state_selected}, wFocus);
+        wBg.addState(new int[]{}, wNorm);
+        weatherView.setBackground(wBg);
+        weatherView.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                openWeatherDialog();
+            }
+        });
+        weatherView.setOnFocusChangeListener(new View.OnFocusChangeListener() {
+            @Override
+            public void onFocusChange(View v, boolean hasFocus) {
+                v.animate()
+                        .scaleX(hasFocus ? 1.07f : 1.0f)
+                        .scaleY(hasFocus ? 1.07f : 1.0f)
+                        .translationZ(hasFocus ? dp(8) : 0f)
+                        .setDuration(150)
+                        .start();
+            }
+        });
         LinearLayout.LayoutParams wp = new LinearLayout.LayoutParams(-2, -2);
-        wp.rightMargin = dp(22);
+        wp.rightMargin = dp(6);
         header.addView(weatherView, wp);
 
+        // Live RAM & Storage Status Pill right next to Clean RAM
+        ramStoragePill = new TextView(this);
+        ramStoragePill.setTextColor(0xFFE8FFF3);
+        ramStoragePill.setTextSize(12);
+        ramStoragePill.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        ramStoragePill.setGravity(Gravity.CENTER);
+        ramStoragePill.setSingleLine(true);
+        ramStoragePill.setPadding(dp(9), dp(6), dp(9), dp(6));
+        ramStoragePill.setFocusable(false);
+        ramStoragePill.setClickable(false);
+        LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(-2, -2);
+        rp.rightMargin = dp(6);
+        header.addView(ramStoragePill, rp);
+        updateRamStoragePill();
+
         // Top Bar Action Buttons: Clean RAM, Wi-Fi, Settings, Options
-        TextView cleanBtn = makeTopButton(ID_BTN_CLEAN, "\uD83E\uDDF9  Clean RAM", new View.OnClickListener() {
+        TextView cleanBtn = makeTopButton(ID_BTN_CLEAN, "\uD83E\uDDF9 Clean RAM", new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 cleanRam();
             }
         });
         LinearLayout.LayoutParams bp0 = new LinearLayout.LayoutParams(-2, -2);
-        bp0.rightMargin = dp(12);
+        bp0.rightMargin = dp(6);
         header.addView(cleanBtn, bp0);
 
-        TextView wifiBtn = makeTopButton(ID_BTN_WIFI, "\uD83D\uDCF6  Wi-Fi", new View.OnClickListener() {
+        wifiBtn = makeTopButton(ID_BTN_WIFI, "\uD83D\uDCF6 Wi-Fi", new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 openWifiSettings();
             }
         });
         LinearLayout.LayoutParams bp1 = new LinearLayout.LayoutParams(-2, -2);
-        bp1.rightMargin = dp(12);
+        bp1.rightMargin = dp(6);
         header.addView(wifiBtn, bp1);
 
-        TextView settingsBtn = makeTopButton(ID_BTN_SETTINGS, "\u2699\uFE0F  Settings", new View.OnClickListener() {
+        TextView tvSettingsBtn = makeTopButton(ID_BTN_TV_SETTINGS, "\uD83D\uDD27 Fire TV", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                openSystemSettingsDirect();
+            }
+        });
+        LinearLayout.LayoutParams bpTv = new LinearLayout.LayoutParams(-2, -2);
+        bpTv.rightMargin = dp(6);
+        header.addView(tvSettingsBtn, bpTv);
+
+        TextView settingsBtn = makeTopButton(ID_BTN_SETTINGS, "\u2699\uFE0F Settings", new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 openMainSettings();
             }
         });
         LinearLayout.LayoutParams bp2 = new LinearLayout.LayoutParams(-2, -2);
-        bp2.rightMargin = dp(12);
+        bp2.rightMargin = dp(6);
         header.addView(settingsBtn, bp2);
 
-        TextView optionsBtn = makeTopButton(ID_BTN_OPTIONS, "\u2630  Options", new View.OnClickListener() {
+        TextView optionsBtn = makeTopButton(ID_BTN_OPTIONS, "\u2630 Options", new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 showMainMenu();
@@ -464,12 +613,16 @@ public class HomeActivity extends Activity {
         });
         header.addView(optionsBtn, new LinearLayout.LayoutParams(-2, -2));
 
+        cleanBtn.setNextFocusLeftId(ID_BTN_WEATHER);
         cleanBtn.setNextFocusRightId(ID_BTN_WIFI);
         wifiBtn.setNextFocusLeftId(ID_BTN_CLEAN);
-        wifiBtn.setNextFocusRightId(ID_BTN_SETTINGS);
-        settingsBtn.setNextFocusLeftId(ID_BTN_WIFI);
+        wifiBtn.setNextFocusRightId(ID_BTN_TV_SETTINGS);
+        tvSettingsBtn.setNextFocusLeftId(ID_BTN_WIFI);
+        tvSettingsBtn.setNextFocusRightId(ID_BTN_SETTINGS);
+        settingsBtn.setNextFocusLeftId(ID_BTN_TV_SETTINGS);
         settingsBtn.setNextFocusRightId(ID_BTN_OPTIONS);
         optionsBtn.setNextFocusLeftId(ID_BTN_SETTINGS);
+        updateNetworkAndBluetoothBadges();
 
         // 5-column wide rectangular app grid
         grid = new GridView(this);
@@ -521,11 +674,64 @@ public class HomeActivity extends Activity {
             }
         });
 
+        LinearLayout bottomBar = new LinearLayout(this);
+        bottomBar.setOrientation(LinearLayout.HORIZONTAL);
+        bottomBar.setGravity(Gravity.CENTER_VERTICAL);
+        bottomBar.setClipChildren(false);
+        bottomBar.setClipToPadding(false);
+
         TextView hint = new TextView(this);
-        hint.setText("Hold OK on an app: move / hide    \u2022    Press UP for Wi-Fi & Settings    \u2022    Menu button: options");
+        hint.setText("Hold OK on an app: move / hide   \u2022   Press UP for Top Bar   \u2022   Menu: options");
         hint.setTextColor(0x99FFFFFF);
         hint.setTextSize(13);
-        column.addView(hint, new LinearLayout.LayoutParams(-2, -2));
+        hint.setSingleLine(true);
+        bottomBar.addView(hint, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        cricketPill = new TextView(this);
+        cricketPill.setId(ID_BTN_CRICKET);
+        cricketPill.setText("\uD83C\uDFCF Loading cricket...");
+        cricketPill.setTextColor(0xFFE0F2FE);
+        cricketPill.setTextSize(13);
+        cricketPill.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        cricketPill.setSingleLine(true);
+        cricketPill.setGravity(Gravity.CENTER);
+        cricketPill.setPadding(dp(14), dp(6), dp(14), dp(6));
+        cricketPill.setFocusable(true);
+        cricketPill.setFocusableInTouchMode(false);
+        cricketPill.setClickable(true);
+        cricketPill.setNextFocusUpId(ID_GRID);
+        StateListDrawable cBg = new StateListDrawable();
+        GradientDrawable cFocus = new GradientDrawable();
+        cFocus.setColor(0x660284C7);
+        cFocus.setCornerRadius(dp(18));
+        cFocus.setStroke(dp(2), Color.WHITE);
+        GradientDrawable cNorm = new GradientDrawable();
+        cNorm.setColor(0x400F172A);
+        cNorm.setCornerRadius(dp(18));
+        cNorm.setStroke(dp(1), 0x6638BDF8);
+        cBg.addState(new int[]{android.R.attr.state_focused}, cFocus);
+        cBg.addState(new int[]{android.R.attr.state_selected}, cFocus);
+        cBg.addState(new int[]{}, cNorm);
+        cricketPill.setBackground(cBg);
+        cricketPill.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                openCricketDialog();
+            }
+        });
+        cricketPill.setOnFocusChangeListener(new View.OnFocusChangeListener() {
+            @Override
+            public void onFocusChange(View v, boolean hasFocus) {
+                v.animate()
+                        .scaleX(hasFocus ? 1.06f : 1.0f)
+                        .scaleY(hasFocus ? 1.06f : 1.0f)
+                        .setDuration(140)
+                        .start();
+            }
+        });
+        bottomBar.addView(cricketPill, new LinearLayout.LayoutParams(-2, -2));
+        column.addView(bottomBar, new LinearLayout.LayoutParams(-1, -2));
+        updateCricketPillVisibility();
 
         // Full-Screen Ambient Screensaver Overlay (fades in after 5 minutes idle)
         screensaverOverlay = new FrameLayout(this);
@@ -572,6 +778,16 @@ public class HomeActivity extends Activity {
         LinearLayout.LayoutParams ssWeatherLp = new LinearLayout.LayoutParams(-2, -2);
         ssWeatherLp.topMargin = dp(18);
         screensaverCard.addView(screensaverWeatherView, ssWeatherLp);
+
+        screensaverCricketView = new TextView(this);
+        screensaverCricketView.setText("");
+        screensaverCricketView.setTextColor(0xCC7DD3FC);
+        screensaverCricketView.setTextSize(18);
+        screensaverCricketView.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        screensaverCricketView.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams ssCricketLp = new LinearLayout.LayoutParams(-2, -2);
+        ssCricketLp.topMargin = dp(10);
+        screensaverCard.addView(screensaverCricketView, ssCricketLp);
 
         TextView ssHint = new TextView(this);
         ssHint.setText("\uD83C\uDF19  Ambient Anti-Burn-In Mode   \u2022   Press any button to wake");
@@ -633,6 +849,46 @@ public class HomeActivity extends Activity {
         String msg = "\uD83E\uDDF9 0 background apps running \u2022 RAM clean ("
                 + afterMB + " / " + totalMB + " MB free" + (freed > 0 ? ", +" + freed + " MB" : "") + ")";
         Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+        updateRamStoragePill();
+    }
+
+    private void updateRamStoragePill() {
+        if (ramStoragePill == null) return;
+        try {
+            ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
+            int usedPct = 0;
+            boolean lowMem = false;
+            if (am != null) {
+                ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+                am.getMemoryInfo(mi);
+                long totalMB = Math.max(1L, mi.totalMem / (1024L * 1024L));
+                long availMB = mi.availMem / (1024L * 1024L);
+                usedPct = (int) Math.min(100L, Math.max(0L, Math.round(((totalMB - availMB) * 100.0) / totalMB)));
+                lowMem = mi.lowMemory;
+            }
+            StatFs stat = new StatFs(Environment.getDataDirectory().getPath());
+            double freeGB = stat.getAvailableBytes() / (1024.0 * 1024.0 * 1024.0);
+            String text = String.format(Locale.getDefault(), "RAM %d%% \u2022 %.1fGB", usedPct, freeGB);
+            ramStoragePill.setText(text);
+
+            GradientDrawable bg = new GradientDrawable();
+            bg.setCornerRadius(dp(20));
+            if (usedPct >= 90 || lowMem) {
+                bg.setColor(0x66F44336);
+                bg.setStroke(dp(1), 0xCCFF8A80);
+                ramStoragePill.setTextColor(Color.WHITE);
+            } else if (usedPct >= 78) {
+                bg.setColor(0x55FF9800);
+                bg.setStroke(dp(1), 0xCCFFB74D);
+                ramStoragePill.setTextColor(0xFFFFF8E1);
+            } else {
+                bg.setColor(0x3300E676);
+                bg.setStroke(dp(1), 0x6669F0AE);
+                ramStoragePill.setTextColor(0xFFE8FFF3);
+            }
+            ramStoragePill.setBackground(bg);
+        } catch (Throwable ignored) {
+        }
     }
 
     private void openWifiSettings() {
@@ -648,6 +904,29 @@ public class HomeActivity extends Activity {
                 startActivity(i);
             } catch (Throwable t2) {
                 Toast.makeText(this, "Unable to open Wi-Fi settings", Toast.LENGTH_SHORT).show();
+            }
+        }
+    }
+
+    private void updateNetworkAndBluetoothBadges() {
+        if (wifiBtn != null) {
+            try {
+                ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+                NetworkInfo ni = cm != null ? cm.getActiveNetworkInfo() : null;
+                if (ni != null && ni.isConnected() && ni.getType() == ConnectivityManager.TYPE_WIFI) {
+                    WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                    WifiInfo wi = wm != null ? wm.getConnectionInfo() : null;
+                    int freq = wi != null ? wi.getFrequency() : 0;
+                    String band = freq >= 4900 ? "5G" : (freq >= 2400 ? "2.4G" : "Wi-Fi");
+                    int bars = wi != null ? WifiManager.calculateSignalLevel(wi.getRssi(), 4) : 3;
+                    String dots = bars >= 3 ? "" : (bars == 2 ? " \u2022\u2022" : " \u2022");
+                    wifiBtn.setText("\uD83D\uDCF6 " + band + dots);
+                } else if (ni != null && ni.isConnected() && ni.getType() == ConnectivityManager.TYPE_ETHERNET) {
+                    wifiBtn.setText("\uD83C\uDF10 LAN");
+                } else {
+                    wifiBtn.setText("\uD83D\uDCF6 Off");
+                }
+            } catch (Throwable ignored) {
             }
         }
     }
@@ -700,12 +979,28 @@ public class HomeActivity extends Activity {
     }
 
     private void openSystemSettingsDirect() {
+        HomeAccessibilityService.allowSettingsWindow(4000);
         try {
-            Intent i = new Intent(Settings.ACTION_SETTINGS);
+            Intent i = new Intent("amazon.intent.action.MAINSETTINGS");
+            i.setClassName("com.amazon.tv.launcher", "com.amazon.tv.launcher.ui.MainSettingsActivity");
             i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             startActivity(i);
         } catch (Throwable t) {
-            Toast.makeText(this, "Unable to open Settings", Toast.LENGTH_SHORT).show();
+            try {
+                Intent i = new Intent(Settings.ACTION_SETTINGS);
+                i.setClassName("com.amazon.tv.launcher", "com.amazon.tv.launcher.ui.SettingsActivity");
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(i);
+            } catch (Throwable t2) {
+                try {
+                    Intent i = new Intent();
+                    i.setClassName("com.amazon.tv.settings.v2", "com.amazon.tv.settings.v2.tv.device.DeviceActivity");
+                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(i);
+                } catch (Throwable t3) {
+                    Toast.makeText(this, "Unable to open Settings", Toast.LENGTH_SHORT).show();
+                }
+            }
         }
     }
 
@@ -773,10 +1068,48 @@ public class HomeActivity extends Activity {
                 .show();
     }
 
+    private String getSleepTimerLabel() {
+        int rem = HomeAccessibilityService.getSleepRemainingMinutes();
+        return rem > 0 ? (rem + " min left") : "Off";
+    }
+
+    private void showSleepTimerDialog() {
+        final String[] labels = {
+                "Off (Cancel Sleep Timer)",
+                "15 minutes",
+                "30 minutes",
+                "60 minutes (1 hour)",
+                "90 minutes (1.5 hours)",
+                "120 minutes (2 hours)"
+        };
+        final int[] mins = {0, 15, 30, 60, 90, 120};
+        int cur = HomeAccessibilityService.getSleepRemainingMinutes();
+        int checked = (cur == 0) ? 0 : -1;
+        new AlertDialog.Builder(this)
+                .setTitle("\uD83C\uDF19  Sleep Timer (" + getSleepTimerLabel() + ")")
+                .setSingleChoiceItems(labels, checked, new android.content.DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(android.content.DialogInterface d, int which) {
+                        ensureAccessibilityEnabled();
+                        int m = mins[which];
+                        HomeAccessibilityService.setSleepTimerMinutes(m);
+                        d.dismiss();
+                        Toast.makeText(HomeActivity.this,
+                                m == 0 ? "\uD83C\uDF19 Sleep Timer turned OFF"
+                                        : "\uD83C\uDF19 Sleep Timer set for " + m + " minutes",
+                                Toast.LENGTH_LONG).show();
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
     private void openMainSettings() {
         final String[] opts = {
+                "\uD83C\uDF19  Sleep Timer (" + getSleepTimerLabel() + ")",
                 "\uD83C\uDFA8  Choose Dual-Color Wallpaper (" + getCurrentWallpaperName() + ")",
                 "\uD83D\uDD32  Round App Icon Edges (" + getCornerPercent() + "%  \u2022  5% to 50%)",
+                "\uD83C\uDFCF  Live Cricket Score Pill: " + (isCricketEnabled() ? "ON" : "OFF"),
                 "\uD83C\uDF19  Start Ambient Screensaver Now (Auto: 5 min idle)",
                 "\u2630  More Fire Home Options (Hidden Apps, Weather)",
                 "\u2699\uFE0F  Fire TV System Settings"
@@ -787,14 +1120,18 @@ public class HomeActivity extends Activity {
                     @Override
                     public void onClick(android.content.DialogInterface d, int which) {
                         if (which == 0) {
-                            showWallpaperPickerDialog();
+                            showSleepTimerDialog();
                         } else if (which == 1) {
-                            showCornerRoundnessDialog();
+                            showWallpaperPickerDialog();
                         } else if (which == 2) {
-                            startScreensaver();
+                            showCornerRoundnessDialog();
                         } else if (which == 3) {
-                            showMainMenu();
+                            toggleCricketPill();
                         } else if (which == 4) {
+                            startScreensaver();
+                        } else if (which == 5) {
+                            showMainMenu();
+                        } else if (which == 6) {
                             openSystemSettingsDirect();
                         }
                     }
@@ -892,23 +1229,31 @@ public class HomeActivity extends Activity {
 
     private void showItemMenu(final int pos) {
         final AppItem it = items.get(pos);
-        final String[] opts = {"Move left", "Move right", "Hide", "Cancel"};
+        final String[] opts = {
+                "\u2139\uFE0F  App Info / Clear Cache / Force Stop",
+                "\u2B05\uFE0F  Move left",
+                "\u27A1\uFE0F  Move right",
+                "\uD83D\uDE48  Hide",
+                "Cancel"
+        };
         new AlertDialog.Builder(this).setTitle(it.label).setItems(opts, new android.content.DialogInterface.OnClickListener() {
             @Override
             public void onClick(android.content.DialogInterface d, int which) {
-                if (which == 0 && pos > 0) {
+                if (which == 0) {
+                    openAppDetails(it);
+                } else if (which == 1 && pos > 0) {
                     Collections.swap(items, pos, pos - 1);
                     saveOrder();
                     selectedAfterMove = pos - 1;
                     adapter.notifyDataSetChanged();
                     restoreSelection();
-                } else if (which == 1 && pos < items.size() - 1) {
+                } else if (which == 2 && pos < items.size() - 1) {
                     Collections.swap(items, pos, pos + 1);
                     saveOrder();
                     selectedAfterMove = pos + 1;
                     adapter.notifyDataSetChanged();
                     restoreSelection();
-                } else if (which == 2) {
+                } else if (which == 3) {
                     Set<String> hidden = new HashSet<>(prefs.getStringSet(KEY_HIDDEN, new HashSet<String>()));
                     hidden.add(it.id);
                     prefs.edit().putStringSet(KEY_HIDDEN, hidden).apply();
@@ -916,6 +1261,20 @@ public class HomeActivity extends Activity {
                 }
             }
         }).show();
+    }
+
+    private void openAppDetails(AppItem it) {
+        try {
+            String pkg = (it.launch != null && it.launch.getComponent() != null)
+                    ? it.launch.getComponent().getPackageName()
+                    : (it.id != null && it.id.contains("/") ? it.id.substring(0, it.id.indexOf('/')) : it.id);
+            Intent i = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+            i.setData(android.net.Uri.parse("package:" + pkg));
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+        } catch (Throwable t) {
+            Toast.makeText(this, "Unable to open App Info", Toast.LENGTH_SHORT).show();
+        }
     }
 
     private void restoreSelection() {
@@ -1157,14 +1516,21 @@ public class HomeActivity extends Activity {
                                 .putString(KEY_CITY, "Mysore").apply();
                     }
                     String url = String.format(Locale.US,
-                            "https://api.open-meteo.com/v1/forecast?latitude=%f&longitude=%f&current=temperature_2m,weather_code",
+                            "https://api.open-meteo.com/v1/forecast?latitude=%f&longitude=%f"
+                                    + "&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m"
+                                    + "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max"
+                                    + "&timezone=auto&forecast_days=3",
                             lat, lon);
-                    JSONObject cur = new JSONObject(httpGet(url)).getJSONObject("current");
+                    final JSONObject rootJson = new JSONObject(httpGet(url));
+                    final JSONObject cur = rootJson.getJSONObject("current");
+                    final String finalCity = city;
                     final String text = String.format(Locale.getDefault(), "%s  %d\u00B0C  %s",
                             icon(cur.getInt("weather_code")), Math.round(cur.getDouble("temperature_2m")), city);
                     runOnUiThread(new Runnable() {
                         @Override
                         public void run() {
+                            lastWeatherJson = rootJson;
+                            lastWeatherCity = finalCity;
                             weatherView.setText(text);
                             if (screensaverWeatherView != null) {
                                 screensaverWeatherView.setText(text);
@@ -1183,6 +1549,546 @@ public class HomeActivity extends Activity {
         }).start();
     }
 
+    private boolean isCricketEnabled() {
+        return prefs == null || prefs.getBoolean(KEY_CRICKET_ENABLED, true);
+    }
+
+    private void updateCricketPillVisibility() {
+        boolean on = isCricketEnabled();
+        if (cricketPill != null) {
+            cricketPill.setVisibility(on ? View.VISIBLE : View.GONE);
+        }
+        if (screensaverCricketView != null) {
+            screensaverCricketView.setVisibility(on && screensaverCricketView.getText().length() > 0
+                    ? View.VISIBLE : View.GONE);
+        }
+    }
+
+    private void toggleCricketPill() {
+        boolean next = !isCricketEnabled();
+        prefs.edit().putBoolean(KEY_CRICKET_ENABLED, next).apply();
+        updateCricketPillVisibility();
+        handler.removeCallbacks(cricketTick);
+        if (next) {
+            handler.post(cricketTick);
+        }
+        Toast.makeText(this, "Live Cricket Score Pill: " + (next ? "ON" : "OFF"), Toast.LENGTH_SHORT).show();
+    }
+
+    private static boolean isIndiaMatch(String abbr0, String abbr1, String shortName) {
+        String u0 = abbr0 == null ? "" : abbr0.toUpperCase(Locale.US);
+        String u1 = abbr1 == null ? "" : abbr1.toUpperCase(Locale.US);
+        String sn = shortName == null ? "" : shortName.toUpperCase(Locale.US);
+        return u0.startsWith("IND") || u0.startsWith("INW")
+                || u1.startsWith("IND") || u1.startsWith("INW")
+                || sn.contains("INDIA");
+    }
+
+    private void fetchCricketScores() {
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    String bestIndiaLive = null;
+                    String bestAnyLive = null;
+                    String bestIndiaRecent = null;
+                    String bestAnyRecent = null;
+                    final List<String> liveLines = new ArrayList<>();
+                    final List<String> recentLines = new ArrayList<>();
+                    final List<String> upcomingLines = new ArrayList<>();
+
+                    String raw = httpGet("https://site.api.espn.com/apis/site/v2/sports/cricket/scorepanel");
+                    JSONObject root = new JSONObject(raw);
+                    org.json.JSONArray scores = root.optJSONArray("scores");
+                    if (scores != null) {
+                        for (int s = 0; s < scores.length(); s++) {
+                            JSONObject scoreObj = scores.getJSONObject(s);
+                            org.json.JSONArray leagues = scoreObj.optJSONArray("leagues");
+                            String leagueAbbr = (leagues != null && leagues.length() > 0)
+                                    ? leagues.getJSONObject(0).optString("abbreviation", "").trim()
+                                    : "";
+                            org.json.JSONArray events = scoreObj.optJSONArray("events");
+                            if (events == null) continue;
+                            for (int e = 0; e < events.length(); e++) {
+                                JSONObject ev = events.getJSONObject(e);
+                                String shortName = ev.optString("shortName", "");
+                                JSONObject stType = ev.getJSONObject("status").getJSONObject("type");
+                                String state = stType.optString("state", "");
+                                String detail = stType.optString("shortDetail", "");
+                                org.json.JSONArray comps = ev.optJSONArray("competitions");
+                                if (comps == null || comps.length() == 0) continue;
+                                org.json.JSONArray competitors = comps.getJSONObject(0).optJSONArray("competitors");
+                                if (competitors == null || competitors.length() < 2) continue;
+                                JSONObject c0 = competitors.getJSONObject(0);
+                                JSONObject c1 = competitors.getJSONObject(1);
+                                String a0 = c0.getJSONObject("team").optString("abbreviation", "");
+                                String a1 = c1.getJSONObject("team").optString("abbreviation", "");
+                                boolean india = isIndiaMatch(a0, a1, shortName);
+                                // Keep only Cricinfo-featured major/international tours & leagues (or any India match)
+                                if (leagueAbbr.isEmpty() && !india) continue;
+
+                                String sc0 = c0.optString("score", "").trim();
+                                String sc1 = c1.optString("score", "").trim();
+                                String summary = a0 + (sc0.isEmpty() ? "" : " " + sc0)
+                                        + " vs " + a1 + (sc1.isEmpty() ? "" : " " + sc1);
+                                if ("in".equals(state)) {
+                                    String line = "\uD83D\uDD34 LIVE \u2022 " + summary;
+                                    if (india) {
+                                        liveLines.add(0, line);
+                                        if (bestIndiaLive == null) {
+                                            bestIndiaLive = "\uD83C\uDDEE\uD83C\uDDF3 LIVE \u2022 " + summary;
+                                        }
+                                    } else {
+                                        liveLines.add(line);
+                                        if (bestAnyLive == null) {
+                                            bestAnyLive = "\uD83C\uDFCF LIVE \u2022 " + summary;
+                                        }
+                                    }
+                                } else if ("post".equals(state)) {
+                                    String line = summary + " (" + detail + ")";
+                                    if (india) {
+                                        recentLines.add(0, "\uD83C\uDDEE\uD83C\uDDF3 " + line);
+                                        if (bestIndiaRecent == null) {
+                                            bestIndiaRecent = "\uD83C\uDDEE\uD83C\uDDF3 " + detail + " \u2022 " + summary;
+                                        }
+                                    } else {
+                                        recentLines.add(line);
+                                        if (bestAnyRecent == null) {
+                                            bestAnyRecent = "\uD83C\uDFCF " + detail + " \u2022 " + summary;
+                                        }
+                                    }
+                                } else if ("pre".equals(state)) {
+                                    String line = "\uD83D\uDCC5 " + a0 + " vs " + a1 + " (" + detail + ")";
+                                    if (india) upcomingLines.add(0, "\uD83C\uDDEE\uD83C\uDDF3 " + line);
+                                    else upcomingLines.add(line);
+                                }
+                            }
+                        }
+                    }
+
+                    final List<String> allLines = new ArrayList<>(liveLines);
+                    allLines.addAll(recentLines);
+                    allLines.addAll(upcomingLines);
+
+                    final String pillText = bestIndiaLive != null ? bestIndiaLive
+                            : (bestAnyLive != null ? bestAnyLive
+                            : (bestIndiaRecent != null ? bestIndiaRecent
+                            : (bestAnyRecent != null ? bestAnyRecent : "\uD83C\uDFCF No live cricket match")));
+                    final String compact = pillText.length() > 54 ? pillText.substring(0, 51) + "..." : pillText;
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            cricketMatchLines.clear();
+                            cricketMatchLines.addAll(allLines);
+                            if (cricketPill != null) {
+                                cricketPill.setText(compact);
+                            }
+                            if (screensaverCricketView != null) {
+                                screensaverCricketView.setText(compact);
+                                updateCricketPillVisibility();
+                            }
+                        }
+                    });
+                } catch (Throwable ignored) {
+                }
+            }
+        }).start();
+    }
+
+    private void openCricketDialog() {
+        fetchCricketScores();
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(24), dp(20), dp(24), dp(18));
+        GradientDrawable bg = new GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                new int[]{0xFF0F172A, 0xFF1E293B});
+        bg.setCornerRadius(dp(22));
+        bg.setStroke(dp(2), 0x6638BDF8);
+        card.setBackground(bg);
+
+        TextView title = new TextView(this);
+        title.setText("\uD83C\uDFCF  ESPN Live & Recent Cricket");
+        title.setTextColor(Color.WHITE);
+        title.setTextSize(20);
+        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(-2, -2);
+        tlp.bottomMargin = dp(12);
+        card.addView(title, tlp);
+
+        if (cricketMatchLines.isEmpty()) {
+            TextView empty = new TextView(this);
+            empty.setText("No live India match right now. Open Cricinfo or CRICFy TV for full schedules.");
+            empty.setTextColor(0xFFCBD5E1);
+            empty.setTextSize(14);
+            card.addView(empty);
+        } else {
+            int max = Math.min(6, cricketMatchLines.size());
+            for (int i = 0; i < max; i++) {
+                TextView row = new TextView(this);
+                row.setText(cricketMatchLines.get(i));
+                row.setTextColor(cricketMatchLines.get(i).contains("LIVE") ? 0xFFE0F2FE : 0xFFCBD5E1);
+                row.setTextSize(14);
+                row.setPadding(dp(14), dp(10), dp(14), dp(10));
+                GradientDrawable rBg = new GradientDrawable();
+                rBg.setColor(cricketMatchLines.get(i).contains("LIVE") ? 0x260284C7 : 0x16FFFFFF);
+                rBg.setCornerRadius(dp(12));
+                row.setBackground(rBg);
+                LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-1, -2);
+                rlp.bottomMargin = dp(8);
+                card.addView(row, rlp);
+            }
+        }
+
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        btnRow.setGravity(Gravity.END);
+        LinearLayout.LayoutParams brp = new LinearLayout.LayoutParams(-1, -2);
+        brp.topMargin = dp(10);
+
+        final AlertDialog dlg = new AlertDialog.Builder(this).setView(card).create();
+        if (dlg.getWindow() != null) {
+            dlg.getWindow().setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+        }
+
+        TextView refreshCbBtn = makeTopButton(2018, "\uD83D\uDD04 Refresh", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                dlg.dismiss();
+                fetchCricketScores();
+                Toast.makeText(HomeActivity.this, "Refreshing India cricket scores...", Toast.LENGTH_SHORT).show();
+            }
+        });
+        LinearLayout.LayoutParams rcbp = new LinearLayout.LayoutParams(-2, -2);
+        rcbp.rightMargin = dp(8);
+        btnRow.addView(refreshCbBtn, rcbp);
+
+        TextView cricfyBtn = makeTopButton(2020, "\uD83D\uDCFA CRICFy TV", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                dlg.dismiss();
+                try {
+                    Intent launch = getPackageManager().getLaunchIntentForPackage("com.cricfytv.sports");
+                    if (launch != null) {
+                        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        startActivity(launch);
+                    } else {
+                        Toast.makeText(HomeActivity.this, "CRICFy TV not installed", Toast.LENGTH_SHORT).show();
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+        LinearLayout.LayoutParams cbp = new LinearLayout.LayoutParams(-2, -2);
+        cbp.rightMargin = dp(8);
+        btnRow.addView(cricfyBtn, cbp);
+
+        TextView cricinfoBtn = makeTopButton(2023, "\uD83C\uDF10 Cricinfo", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                dlg.dismiss();
+                try {
+                    Intent launch = getPackageManager().getLaunchIntentForPackage("com.july.cricinfo");
+                    if (launch != null) {
+                        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        startActivity(launch);
+                    } else {
+                        Intent web = new Intent(Intent.ACTION_VIEW,
+                                android.net.Uri.parse("https://www.espncricinfo.com/live-cricket-score"));
+                        web.setPackage("com.phlox.tvwebbrowser");
+                        web.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        startActivity(web);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+        btnRow.addView(cricinfoBtn, new LinearLayout.LayoutParams(-2, -2));
+        card.addView(btnRow, brp);
+
+        LinearLayout btnRow2 = new LinearLayout(this);
+        btnRow2.setOrientation(LinearLayout.HORIZONTAL);
+        btnRow2.setGravity(Gravity.END);
+        LinearLayout.LayoutParams brp2 = new LinearLayout.LayoutParams(-1, -2);
+        brp2.topMargin = dp(8);
+
+        TextView hideBtn = makeTopButton(2021, "Hide Pill", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                dlg.dismiss();
+                toggleCricketPill();
+            }
+        });
+        LinearLayout.LayoutParams hbp = new LinearLayout.LayoutParams(-2, -2);
+        hbp.rightMargin = dp(8);
+        btnRow2.addView(hideBtn, hbp);
+
+        final TextView closeBtn = makeTopButton(2022, "Close", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                dlg.dismiss();
+            }
+        });
+        btnRow2.addView(closeBtn, new LinearLayout.LayoutParams(-2, -2));
+        card.addView(btnRow2, brp2);
+
+        dlg.show();
+        if (dlg.getWindow() != null) {
+            dlg.getWindow().setLayout(dp(640), -2);
+        }
+        closeBtn.post(new Runnable() {
+            @Override
+            public void run() {
+                closeBtn.requestFocus();
+            }
+        });
+    }
+
+    private static String weatherCondition(int code) {
+        if (code == 0) return "Clear Sky";
+        if (code == 1) return "Mainly Clear";
+        if (code == 2) return "Partly Cloudy";
+        if (code == 3) return "Overcast";
+        if (code <= 48) return "Foggy";
+        if (code <= 57) return "Drizzle";
+        if (code <= 67) return "Rainy";
+        if (code <= 77) return "Snowy";
+        if (code >= 80 && code <= 82) return "Showers";
+        return "Thunderstorm";
+    }
+
+    private void openWeatherDialog() {
+        if (lastWeatherJson == null) {
+            Toast.makeText(this, "Fetching latest weather forecast...", Toast.LENGTH_SHORT).show();
+            fetchWeather();
+            return;
+        }
+        try {
+            JSONObject cur = lastWeatherJson.getJSONObject("current");
+            JSONObject daily = lastWeatherJson.getJSONObject("daily");
+            int curCode = cur.optInt("weather_code", 0);
+            long curTemp = Math.round(cur.optDouble("temperature_2m", 24));
+            long feelsLike = Math.round(cur.optDouble("apparent_temperature", curTemp));
+            int humidity = cur.optInt("relative_humidity_2m", 0);
+            long wind = Math.round(cur.optDouble("wind_speed_10m", 0));
+
+            LinearLayout card = new LinearLayout(this);
+            card.setOrientation(LinearLayout.VERTICAL);
+            card.setPadding(dp(26), dp(22), dp(26), dp(20));
+            GradientDrawable cardBg = new GradientDrawable(
+                    GradientDrawable.Orientation.TL_BR,
+                    new int[]{0xFF0F172A, 0xFF1E293B});
+            cardBg.setCornerRadius(dp(24));
+            cardBg.setStroke(dp(2), 0x6638BDF8);
+            card.setBackground(cardBg);
+
+            // Hero Current Weather Banner
+            LinearLayout hero = new LinearLayout(this);
+            hero.setOrientation(LinearLayout.HORIZONTAL);
+            hero.setGravity(Gravity.CENTER_VERTICAL);
+            hero.setPadding(dp(20), dp(16), dp(20), dp(16));
+            GradientDrawable heroBg = new GradientDrawable(
+                    GradientDrawable.Orientation.LEFT_RIGHT,
+                    new int[]{0x380284C7, 0x2838BDF8});
+            heroBg.setCornerRadius(dp(18));
+            heroBg.setStroke(dp(1), 0x447DD3FC);
+            hero.setBackground(heroBg);
+
+            TextView bigIcon = new TextView(this);
+            bigIcon.setText(icon(curCode));
+            bigIcon.setTextSize(42);
+            LinearLayout.LayoutParams ip = new LinearLayout.LayoutParams(-2, -2);
+            ip.rightMargin = dp(16);
+            hero.addView(bigIcon, ip);
+
+            LinearLayout curInfo = new LinearLayout(this);
+            curInfo.setOrientation(LinearLayout.VERTICAL);
+            TextView tempTitle = new TextView(this);
+            tempTitle.setText(curTemp + "\u00B0C  \u2022  " + lastWeatherCity);
+            tempTitle.setTextColor(Color.WHITE);
+            tempTitle.setTextSize(24);
+            tempTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+            curInfo.addView(tempTitle);
+
+            TextView condSub = new TextView(this);
+            condSub.setText(weatherCondition(curCode) + "  \u2022  Feels like " + feelsLike + "\u00B0C");
+            condSub.setTextColor(0xFFBAE6FD);
+            condSub.setTextSize(14);
+            curInfo.addView(condSub);
+            hero.addView(curInfo, new LinearLayout.LayoutParams(0, -2, 1f));
+
+            LinearLayout metaCol = new LinearLayout(this);
+            metaCol.setOrientation(LinearLayout.VERTICAL);
+            metaCol.setGravity(Gravity.END);
+
+            TextView humView = new TextView(this);
+            humView.setText("\uD83D\uDCA7 Humidity  " + humidity + "%");
+            humView.setTextColor(0xFFE0F2FE);
+            humView.setTextSize(14);
+            humView.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            metaCol.addView(humView);
+
+            TextView windView = new TextView(this);
+            windView.setText("\uD83D\uDCA8 Wind  " + wind + " km/h");
+            windView.setTextColor(0xFFBAE6FD);
+            windView.setTextSize(14);
+            LinearLayout.LayoutParams wlp = new LinearLayout.LayoutParams(-2, -2);
+            wlp.topMargin = dp(4);
+            metaCol.addView(windView, wlp);
+            hero.addView(metaCol, new LinearLayout.LayoutParams(-2, -2));
+
+            LinearLayout.LayoutParams heroLp = new LinearLayout.LayoutParams(-1, -2);
+            heroLp.bottomMargin = dp(16);
+            card.addView(hero, heroLp);
+
+            // Section Title
+            TextView sec = new TextView(this);
+            sec.setText("3-DAY FORECAST");
+            sec.setTextColor(0x99CBD5E1);
+            sec.setTextSize(12);
+            sec.setLetterSpacing(0.12f);
+            LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-2, -2);
+            slp.bottomMargin = dp(10);
+            card.addView(sec, slp);
+
+            // 3-Day Forecast Cards Row
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            org.json.JSONArray times = daily.getJSONArray("time");
+            org.json.JSONArray codes = daily.getJSONArray("weather_code");
+            org.json.JSONArray maxs = daily.getJSONArray("temperature_2m_max");
+            org.json.JSONArray mins = daily.getJSONArray("temperature_2m_min");
+            org.json.JSONArray rains = daily.getJSONArray("precipitation_probability_max");
+
+            java.text.SimpleDateFormat inFmt = new java.text.SimpleDateFormat("yyyy-MM-dd", Locale.US);
+            java.text.SimpleDateFormat outFmt = new java.text.SimpleDateFormat("EEE, d MMM", Locale.getDefault());
+
+            int count = Math.min(3, times.length());
+            for (int i = 0; i < count; i++) {
+                LinearLayout dayCard = new LinearLayout(this);
+                dayCard.setOrientation(LinearLayout.VERTICAL);
+                dayCard.setGravity(Gravity.CENTER_HORIZONTAL);
+                dayCard.setPadding(dp(14), dp(14), dp(14), dp(14));
+                GradientDrawable dBg = new GradientDrawable();
+                dBg.setColor(i == 0 ? 0x2638BDF8 : 0x16FFFFFF);
+                dBg.setCornerRadius(dp(16));
+                dBg.setStroke(dp(1), i == 0 ? 0x557DD3FC : 0x28FFFFFF);
+                dayCard.setBackground(dBg);
+
+                String dayLabel;
+                if (i == 0) dayLabel = "Today";
+                else if (i == 1) dayLabel = "Tomorrow";
+                else {
+                    try {
+                        dayLabel = outFmt.format(inFmt.parse(times.getString(i)));
+                    } catch (Throwable e) {
+                        dayLabel = times.getString(i);
+                    }
+                }
+
+                TextView dl = new TextView(this);
+                dl.setText(dayLabel);
+                dl.setTextColor(i == 0 ? 0xFF7DD3FC : Color.WHITE);
+                dl.setTextSize(15);
+                dl.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+                dayCard.addView(dl);
+
+                int dCode = codes.optInt(i, 0);
+                TextView di = new TextView(this);
+                di.setText(icon(dCode));
+                di.setTextSize(30);
+                LinearLayout.LayoutParams dilp = new LinearLayout.LayoutParams(-2, -2);
+                dilp.topMargin = dp(6);
+                dilp.bottomMargin = dp(4);
+                dayCard.addView(di, dilp);
+
+                TextView dc = new TextView(this);
+                dc.setText(weatherCondition(dCode));
+                dc.setTextColor(0xFFCBD5E1);
+                dc.setTextSize(13);
+                dayCard.addView(dc);
+
+                long hi = Math.round(maxs.optDouble(i, 0));
+                long lo = Math.round(mins.optDouble(i, 0));
+                TextView dt = new TextView(this);
+                dt.setText(hi + "\u00B0  /  " + lo + "\u00B0");
+                dt.setTextColor(Color.WHITE);
+                dt.setTextSize(17);
+                dt.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+                LinearLayout.LayoutParams dtlp = new LinearLayout.LayoutParams(-2, -2);
+                dtlp.topMargin = dp(8);
+                dtlp.bottomMargin = dp(8);
+                dayCard.addView(dt, dtlp);
+
+                int rain = rains.optInt(i, 0);
+                TextView dr = new TextView(this);
+                dr.setText("\u2614 " + rain + "% rain");
+                dr.setTextColor(0xFFBAE6FD);
+                dr.setTextSize(12);
+                dr.setPadding(dp(10), dp(4), dp(10), dp(4));
+                GradientDrawable rBg = new GradientDrawable();
+                rBg.setColor(0x330284C7);
+                rBg.setCornerRadius(dp(12));
+                dr.setBackground(rBg);
+                dayCard.addView(dr);
+
+                LinearLayout.LayoutParams dclp = new LinearLayout.LayoutParams(0, -2, 1f);
+                if (i < count - 1) dclp.rightMargin = dp(12);
+                row.addView(dayCard, dclp);
+            }
+            card.addView(row, new LinearLayout.LayoutParams(-1, -2));
+
+            // Bottom Action Buttons
+            LinearLayout btnRow = new LinearLayout(this);
+            btnRow.setOrientation(LinearLayout.HORIZONTAL);
+            btnRow.setGravity(Gravity.END);
+            LinearLayout.LayoutParams brp = new LinearLayout.LayoutParams(-1, -2);
+            brp.topMargin = dp(18);
+
+            final AlertDialog dlg = new AlertDialog.Builder(this).setView(card).create();
+            if (dlg.getWindow() != null) {
+                dlg.getWindow().setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+                dlg.getWindow().getDecorView().setBackgroundColor(Color.TRANSPARENT);
+                dlg.getWindow().getDecorView().setPadding(0, 0, 0, 0);
+                dlg.getWindow().setDimAmount(0.65f);
+            }
+
+            TextView refreshBtn = makeTopButton(2010, "\uD83D\uDD04 Refresh", new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    dlg.dismiss();
+                    fetchWeather();
+                    Toast.makeText(HomeActivity.this, "Refreshing weather...", Toast.LENGTH_SHORT).show();
+                }
+            });
+            LinearLayout.LayoutParams rbp = new LinearLayout.LayoutParams(-2, -2);
+            rbp.rightMargin = dp(10);
+            btnRow.addView(refreshBtn, rbp);
+
+            final TextView closeBtn = makeTopButton(2011, "Close", new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    dlg.dismiss();
+                }
+            });
+            btnRow.addView(closeBtn, new LinearLayout.LayoutParams(-2, -2));
+            card.addView(btnRow, brp);
+
+            dlg.show();
+            if (dlg.getWindow() != null) {
+                dlg.getWindow().setLayout(dp(640), -2);
+            }
+            closeBtn.post(new Runnable() {
+                @Override
+                public void run() {
+                    closeBtn.requestFocus();
+                }
+            });
+        } catch (Throwable t) {
+            Toast.makeText(this, "Unable to parse forecast", Toast.LENGTH_SHORT).show();
+        }
+    }
+
     private static String icon(int code) {
         if (code == 0) return "\u2600\uFE0F";
         if (code <= 3) return "\u26C5";
@@ -1194,9 +2100,11 @@ public class HomeActivity extends Activity {
 
     private static String httpGet(String u) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(u).openConnection();
+        c.setUseCaches(false);
+        c.setRequestProperty("Cache-Control", "no-cache");
         c.setConnectTimeout(8000);
         c.setReadTimeout(8000);
-        c.setRequestProperty("User-Agent", "FireHome/1.1");
+        c.setRequestProperty("User-Agent", "Mozilla/5.0");
         BufferedReader r = new BufferedReader(new InputStreamReader(c.getInputStream()));
         StringBuilder sb = new StringBuilder();
         String line;

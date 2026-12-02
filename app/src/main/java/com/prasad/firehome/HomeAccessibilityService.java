@@ -22,8 +22,8 @@ import java.util.List;
  * 1) Intercepts the Fire TV Home button and stock Amazon Launcher window state
  *    so pressing Home always opens Fire Home.
  * 2) When the user clicks "Clean RAM" in Fire Home:
- *    - Opens each running background app's Settings page with "Force stop" automatically highlighted.
- *    - As soon as the user presses OK (setting FLAG_STOPPED), automatically closes the page
+ *    - Opens each running background app's Settings page and automatically clicks "Force stop".
+ *    - As soon as FLAG_STOPPED is set, automatically closes the page
  *      and advances to the next running app (or returns straight to Fire Home when done).
  */
 public class HomeAccessibilityService extends AccessibilityService {
@@ -33,13 +33,53 @@ public class HomeAccessibilityService extends AccessibilityService {
     private final List<String> stopQueue = new ArrayList<>();
     private String currentStoppingPkg = null;
     private long pkgStartMs = 0;
-    private boolean focusedCurrentPkg = false;
+    private int clickAttempts = 0;
     private int totalToStop = 0;
     private int stepIndex = 0;
     private int actuallyStoppedCount = 0;
     private long beforeMemMB = 0;
     private long totalMemMB = 0;
     private long lastNetMirrorLaunchMs = 0;
+    private boolean inAmazonSettings = false;
+    private static volatile long allowSettingsUntilMs = 0;
+    private static volatile long sleepTargetMs = 0;
+
+    private final Runnable sleepRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (sleepTargetMs <= 0) return;
+            sleepTargetMs = 0;
+            Toast.makeText(HomeAccessibilityService.this,
+                    "\uD83C\uDF19 Sleep Timer: Putting Fire TV to sleep...",
+                    Toast.LENGTH_SHORT).show();
+            if (android.os.Build.VERSION.SDK_INT >= 28) {
+                performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN);
+            }
+        }
+    };
+
+    public static void setSleepTimerMinutes(int minutes) {
+        if (instance == null) return;
+        instance.handler.removeCallbacks(instance.sleepRunnable);
+        if (minutes <= 0) {
+            sleepTargetMs = 0;
+        } else {
+            long delayMs = minutes * 60L * 1000L;
+            sleepTargetMs = System.currentTimeMillis() + delayMs;
+            instance.handler.postDelayed(instance.sleepRunnable, delayMs);
+        }
+    }
+
+    public static int getSleepRemainingMinutes() {
+        if (sleepTargetMs <= 0) return 0;
+        long rem = sleepTargetMs - System.currentTimeMillis();
+        if (rem <= 0) return 0;
+        return (int) Math.max(1L, (rem + 59999L) / 60000L);
+    }
+
+    public static void allowSettingsWindow(long durationMs) {
+        allowSettingsUntilMs = System.currentTimeMillis() + durationMs;
+    }
 
     private final Runnable delayedLaunch = new Runnable() {
         @Override
@@ -60,16 +100,10 @@ public class HomeAccessibilityService extends AccessibilityService {
     private final Runnable stepTimeout = new Runnable() {
         @Override
         public void run() {
-            // If user didn't press OK within 8 seconds, close and return to Fire Home
-            stopQueue.clear();
-            currentStoppingPkg = null;
-            performGlobalAction(GLOBAL_ACTION_BACK);
-            handler.postDelayed(new Runnable() {
-                @Override
-                public void run() {
-                    startFireHome();
-                }
-            }, 250);
+            // If an app didn't stop within 3.5 seconds, skip it and continue with the rest
+            if (currentStoppingPkg != null) {
+                openNextInQueue(true);
+            }
         }
     };
 
@@ -128,7 +162,7 @@ public class HomeAccessibilityService extends AccessibilityService {
             stepIndex++;
             if (!isPackageStopped(next)) {
                 currentStoppingPkg = next;
-                focusedCurrentPkg = false;
+                clickAttempts = 0;
                 pkgStartMs = System.currentTimeMillis();
                 try {
                     String label = getAppLabel(next);
@@ -142,8 +176,8 @@ public class HomeAccessibilityService extends AccessibilityService {
                             | Intent.FLAG_ACTIVITY_CLEAR_TASK
                             | Intent.FLAG_ACTIVITY_NO_ANIMATION);
                     startActivity(i);
-                    handler.postDelayed(pollForceStop, 450);
-                    handler.postDelayed(stepTimeout, 8000);
+                    handler.postDelayed(pollForceStop, 420);
+                    handler.postDelayed(stepTimeout, 25000);
                     return;
                 } catch (Throwable ignored) {
                 }
@@ -200,10 +234,11 @@ public class HomeAccessibilityService extends AccessibilityService {
             openNextInQueue(true);
             return;
         }
-        if (System.currentTimeMillis() - pkgStartMs >= 420) {
+        if (System.currentTimeMillis() - pkgStartMs >= 400 && clickAttempts < 3) {
             AccessibilityNodeInfo root = getRootInActiveWindow();
-            if (root != null && root.getPackageName() != null
-                    && "com.amazon.tv.settings.v2".equals(root.getPackageName().toString())) {
+            String rootPkg = (root != null && root.getPackageName() != null)
+                    ? root.getPackageName().toString() : "null";
+            if (root != null && "com.amazon.tv.settings.v2".equals(rootPkg)) {
                 List<AccessibilityNodeInfo> nodes = root.findAccessibilityNodeInfosByText("Force stop");
                 if (nodes != null && !nodes.isEmpty()) {
                     for (AccessibilityNodeInfo n : nodes) {
@@ -212,9 +247,9 @@ public class HomeAccessibilityService extends AccessibilityService {
                             p = p.getParent();
                         }
                         if (p != null && p.isEnabled() && !p.isFocused()) {
+                            p.performAction(AccessibilityNodeInfo.ACTION_CLICK);
                             p.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
-                            p.performAction(AccessibilityNodeInfo.ACTION_SELECT);
-                            focusedCurrentPkg = true;
+                            clickAttempts++;
                             break;
                         }
                     }
@@ -263,11 +298,19 @@ public class HomeAccessibilityService extends AccessibilityService {
             }
         }
 
-        // Normal Home interception when not force-stopping
+        // Normal Home interception when not force-stopping:
+        // Allow MainSettingsActivity and its sub-screens, but immediately intercept stock Home (HomeActivity_vNext).
         if (pkg != null && "com.amazon.tv.launcher".equals(pkg.toString())) {
             CharSequence cls = event.getClassName();
             String c = cls == null ? "" : cls.toString();
             if (c.contains("Settings")) {
+                inAmazonSettings = true;
+                return;
+            }
+            if (event.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+                    && (c.contains("Home") || c.contains("Launcher"))) {
+                inAmazonSettings = false;
+            } else if (inAmazonSettings || System.currentTimeMillis() < allowSettingsUntilMs) {
                 return;
             }
             startFireHome();
@@ -289,6 +332,8 @@ public class HomeAccessibilityService extends AccessibilityService {
         }
         if (keyCode == KeyEvent.KEYCODE_HOME) {
             if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                inAmazonSettings = false;
+                allowSettingsUntilMs = 0;
                 stopQueue.clear();
                 currentStoppingPkg = null;
                 handler.removeCallbacks(stepTimeout);

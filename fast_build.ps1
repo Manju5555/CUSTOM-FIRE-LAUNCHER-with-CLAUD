@@ -14,6 +14,7 @@ Write-Host "1. Compiling resources with aapt2..."
 & "$bt\aapt2.exe" compile --dir "$proj\res" -o "$out\res.zip"
 & "$bt\aapt2.exe" link -o "$out\apk\unaligned.apk" `
     -I $androidJar `
+    -A "$proj\assets" `
     --manifest "$proj\AndroidManifest.xml" `
     --java "$out\gen" `
     "$out\res.zip"
@@ -23,9 +24,9 @@ $javaFiles = Get-ChildItem -Path "$proj\java", "$out\gen" -Recurse -Filter "*.ja
 & "$jdk\bin\javac.exe" --release 11 -cp $androidJar -d "$out\obj" $javaFiles
 
 Write-Host "3. Converting bytecode to DEX with d8..."
-$classFiles = Get-ChildItem -Path "$out\obj" -Recurse -Filter "*.class" | ForEach-Object { $_.FullName }
+& "$jdk\bin\jar.exe" -cf "$out\classes.jar" -C "$out\obj" .
 $env:JAVA_HOME = $jdk
-& "$bt\d8.bat" --lib $androidJar --min-api 22 --output "$out\apk" $classFiles
+& "$bt\d8.bat" --lib $androidJar --min-api 22 --output "$out\apk" "$out\classes.jar"
 
 Write-Host "4. Adding classes.dex to APK..."
 Push-Location "$out\apk"
@@ -41,6 +42,6 @@ if (!(Test-Path $ks)) {
     & "$jdk\bin\keytool.exe" -genkeypair -keystore $ks -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=FireHome,O=Android,C=US"
 }
 & "$bt\apksigner.bat" sign --ks $ks --ks-pass pass:android --key-pass pass:android --out "$out\FireHome.apk" "$out\apk\aligned.apk"
-Copy-Item -Path "$out\FireHome.apk" -Destination "$root\FIRE_TV_CUSTOM_HS_VER2.apk" -Force
+Copy-Item -Path "$out\FireHome.apk" -Destination "$root\FIRE_TV_CUSTOM_HS_VER3.apk" -Force
 
-Get-Item "$root\FIRE_TV_CUSTOM_HS_VER2.apk" | Select-Object FullName, Length
+Get-Item "$root\FIRE_TV_CUSTOM_HS_VER3.apk" | Select-Object FullName, Length
